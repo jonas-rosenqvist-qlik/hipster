@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blind Player</title>
+<style>
+  body { font-family: system-ui, sans-serif; background:#111; color:#eee; margin:0; padding:16px; text-align:center; }
+  button { font-size:1.05rem; padding:12px 18px; margin:5px; border:0; border-radius:12px; background:#1db954; color:#000; font-weight:600; }
+  button.secondary { background:#333; color:#eee; }
+  select { font-size:1rem; padding:6px; border-radius:8px; background:#222; color:#eee; border:1px solid #444; }
+  video { width:100%; max-width:420px; border-radius:12px; background:#000; }
+  #status { margin:10px 0; min-height:1.5em; color:#aaa; }
+  #big { font-size:3.5rem; margin:10px 0 0; }
+  #timer { font-size:2.5rem; font-variant-numeric:tabular-nums; margin:4px 0 10px; }
+  #answer { margin:12px auto; padding:12px; max-width:420px; background:#222; border-radius:12px; font-size:1.1rem; }
+  #teams { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; margin:20px auto 0; max-width:480px; }
+  .team { background:#1c1c1c; border-radius:12px; padding:8px 10px; min-width:100px; }
+  .team input { width:90px; background:transparent; color:#eee; border:0; border-bottom:1px solid #444; text-align:center; font-size:1rem; }
+  .score { font-size:1.8rem; font-weight:700; }
+  .team button { padding:4px 14px; font-size:1.2rem; margin:2px; background:#333; color:#eee; }
+  .hidden { display:none; }
+  .row { margin:8px 0; color:#aaa; }
+</style>
+</head>
+<body>
+  <h2>Blind Player</h2>
+  <div id="status"></div>
+
+  <div id="login" class="hidden">
+    <button id="connect">Connect Spotify</button>
+  </div>
+
+  <div id="scanner" class="hidden">
+    <video id="video" playsinline muted></video>
+    <canvas id="canvas" class="hidden"></canvas>
+  </div>
+
+  <div id="playing" class="hidden">
+    <div id="big">🎵</div>
+    <div id="timer"></div>
+    <div>
+      <button id="pause" class="secondary">Pause</button>
+      <button id="replay" class="secondary">Replay</button>
+    </div>
+    <div>
+      <button id="reveal">Reveal answer</button>
+      <button id="next">Scan next card</button>
+    </div>
+    <div id="answer" class="hidden"></div>
+  </div>
+
+  <div class="row">
+    Play time:
+    <select id="limit">
+      <option value="0">Unlimited</option>
+      <option value="15">15 s</option>
+      <option value="20" selected>20 s</option>
+      <option value="30">30 s</option>
+      <option value="45">45 s</option>
+    </select>
+    Teams:
+    <select id="teamCount">
+      <option>2</option><option>3</option><option>4</option><option>5</option><option>6</option>
+    </select>
+  </div>
+  <div id="teams"></div>
+  <button id="resetScores" class="secondary">Reset scores</button>
+
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+// ====== CONFIG ======
+// 1. Create an app at https://developer.spotify.com/dashboard
+// 2. Add this page's exact URL as a Redirect URI (must be https, or http://127.0.0.1:PORT/...)
+// 3. Paste the Client ID here
+const CLIENT_ID = "YOUR_SPOTIFY_CLIENT_ID";
+// =====================
+
+const REDIRECT_URI = location.origin + location.pathname;
+const SCOPES = "user-modify-playback-state user-read-playback-state";
+const $ = id => document.getElementById(id);
+const show = (id, on) => $(id).classList.toggle("hidden", !on);
+const setStatus = t => $("status").textContent = t;
+
+let currentUri = null;
+let scanning = false;
+let stream = null;
+let timerId = null;
+
+/* ---------- Auth (PKCE, no backend needed) ---------- */
+function rand(n) {
+  const a = new Uint8Array(n); crypto.getRandomValues(a);
+  return btoa(String.fromCharCode(...a)).replace(/[^A-Za-z0-9]/g, "").slice(0, n);
+}
+async function sha256b64url(s) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return btoa(String.fromCharCode(...new Uint8Array(d))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function login() {
+  const verifier = rand(64);
+  localStorage.setItem("verifier", verifier);
+  const p = new URLSearchParams({
+    client_id: CLIENT_ID, response_type: "code", redirect_uri: REDIRECT_URI,
+    scope: SCOPES, code_challenge_method: "S256", code_challenge: await sha256b64url(verifier)
+  });
+  location.href = "https://accounts.spotify.com/authorize?" + p;
+}
+async function tokenRequest(params) {
+  const r = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...params })
+  });
+  if (!r.ok) throw new Error("token");
+  const j = await r.json();
+  localStorage.setItem("access", j.access_token);
+  localStorage.setItem("expires", Date.now() + (j.expires_in - 60) * 1000);
+  if (j.refresh_token) localStorage.setItem("refresh", j.refresh_token);
+}
+async function getToken() {
+  if (Date.now() < +localStorage.getItem("expires")) return localStorage.getItem("access");
+  const refresh = localStorage.getItem("refresh");
+  if (!refresh) return null;
+  try { await tokenRequest({ grant_type: "refresh_token", refresh_token: refresh }); }
+  catch { localStorage.removeItem("refresh"); return null; }
+  return localStorage.getItem("access");
+}
+
+/* ---------- Spotify calls ---------- */
+async function api(method, path, body) {
+  const token = await getToken();
+  if (!token) { show("login", true); throw new Error("Please reconnect Spotify"); }
+  return fetch("https://api.spotify.com/v1" + path, {
+    method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  });
+}
+async function play(uri) {
+  currentUri = uri;
+  let r = await api("PUT", "/me/player/play", { uris: [uri] });
+  if (r.status === 404) {
+    const d = await (await api("GET", "/me/player/devices")).json();
+    const dev = (d.devices || [])[0];
+    if (!dev) throw new Error("No Spotify device found. Open Spotify and start any song once.");
+    r = await api("PUT", "/me/player/play?device_id=" + dev.id, { uris: [uri] });
+  }
+  if (r.status === 403) throw new Error("Playback needs Spotify Premium.");
+  if (!r.ok && r.status !== 204) throw new Error("Spotify error " + r.status);
+}
+// Only called when the player taps "Reveal answer"
+async function fetchTrackInfo() {
+  const id = currentUri.split(":").pop();
+  const r = await api("GET", "/tracks/" + id);
+  if (!r.ok) throw new Error("Couldn't load song info (" + r.status + ")");
+  return r.json();
+}
+
+/* ---------- Timer ---------- */
+function clearTimer() { clearInterval(timerId); timerId = null; $("timer").textContent = ""; }
+function startTimer() {
+  clearTimer();
+  let left = +$("limit").value;
+  if (!left) return;
+  $("timer").textContent = left;
+  timerId = setInterval(() => {
+    left--;
+    $("timer").textContent = left > 0 ? left : "⏹";
+    if (left <= 0) {
+      clearTimer();
+      $("timer").textContent = "⏹";
+      api("PUT", "/me/player/pause").catch(() => {});
+    }
+  }, 1000);
+}
+
+/* ---------- QR scanning ---------- */
+function parseTrack(text) {
+  const m = text.match(/track[\/:]([A-Za-z0-9]{22})/);
+  return m ? "spotify:track:" + m[1] : null;
+}
+async function startScan() {
+  clearTimer();
+  show("playing", false); show("answer", false); show("scanner", true);
+  setStatus("Point the camera at a card");
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+  const v = $("video"); v.srcObject = stream; await v.play();
+  scanning = true; tick();
+}
+function stopScan() {
+  scanning = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  show("scanner", false);
+}
+function tick() {
+  if (!scanning) return;
+  const v = $("video"), c = $("canvas");
+  if (v.readyState === v.HAVE_ENOUGH_DATA) {
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(v, 0, 0);
+    const img = ctx.getImageData(0, 0, c.width, c.height);
+    const code = jsQR(img.data, img.width, img.height);
+    if (code) {
+      const uri = parseTrack(code.data);
+      if (uri) { onCard(uri); return; }
+      setStatus("That QR code isn't a Spotify track link");
+    }
+  }
+  requestAnimationFrame(tick);
+}
+async function onCard(uri) {
+  stopScan();
+  show("playing", true); show("answer", false);
+  setStatus("Playing… guess the song!");
+  try { await play(uri); startTimer(); } catch (e) { setStatus(e.message); }
+}
+
+/* ---------- Scoreboard ---------- */
+function loadTeams() {
+  try { return JSON.parse(localStorage.getItem("teams")) || null; } catch { return null; }
+}
+let teams = loadTeams() || [{ name: "Team 1", score: 0 }, { name: "Team 2", score: 0 }];
+function saveTeams() { try { localStorage.setItem("teams", JSON.stringify(teams)); } catch {} }
+function renderTeams() {
+  $("teamCount").value = teams.length;
+  const box = $("teams"); box.innerHTML = "";
+  teams.forEach((t, i) => {
+    const d = document.createElement("div"); d.className = "team";
+    d.innerHTML = `<input value="${t.name.replace(/"/g, "&quot;")}" aria-label="Team name">
+      <div class="score">${t.score}</div>
+      <button data-d="-1">−</button><button data-d="1">+</button>`;
+    d.querySelector("input").onchange = e => { t.name = e.target.value; saveTeams(); };
+    d.querySelectorAll("button").forEach(b => b.onclick = () => {
+      t.score = Math.max(0, t.score + +b.dataset.d); saveTeams(); renderTeams();
+    });
+    box.appendChild(d);
+  });
+}
+$("teamCount").onchange = e => {
+  const n = +e.target.value;
+  while (teams.length < n) teams.push({ name: "Team " + (teams.length + 1), score: 0 });
+  teams = teams.slice(0, n); saveTeams(); renderTeams();
+};
+$("resetScores").onclick = () => { teams.forEach(t => t.score = 0); saveTeams(); renderTeams(); };
+
+/* ---------- Wire up ---------- */
+$("connect").onclick = login;
+$("next").onclick = () => startScan().catch(e => setStatus(e.message));
+$("pause").onclick = () => { clearTimer(); api("PUT", "/me/player/pause").catch(e => setStatus(e.message)); };
+$("replay").onclick = () => currentUri && play(currentUri).then(startTimer).catch(e => setStatus(e.message));
+$("reveal").onclick = async () => {
+  try {
+    const t = await fetchTrackInfo();
+    const year = (t.album && t.album.release_date || "").slice(0, 4);
+    $("answer").textContent = `${t.artists.map(a => a.name).join(", ")} – ${t.name}${year ? " (" + year + ")" : ""}`;
+    show("answer", true);
+  } catch (e) { setStatus(e.message); }
+};
+
+(async function init() {
+  renderTeams();
+  const code = new URLSearchParams(location.search).get("code");
+  if (code) {
+    try {
+      await tokenRequest({ grant_type: "authorization_code", code,
+        redirect_uri: REDIRECT_URI, code_verifier: localStorage.getItem("verifier") });
+    } catch { setStatus("Login failed, try again"); }
+    history.replaceState({}, "", REDIRECT_URI);
+  }
+  if (await getToken()) startScan().catch(e => setStatus(e.message));
+  else show("login", true);
+})();
+</script>
+</body>
+</html>
